@@ -1,5 +1,6 @@
 import pickle
 import numpy as np
+import math
 import os
 import matplotlib.pyplot as plt # For optional visualization
 
@@ -123,72 +124,153 @@ def preprocess_data(images, labels, selected_class_names, all_class_names):
     for i, label_idx in enumerate(new_labels):
         one_hot_labels[i, label_idx] = 1
 
-    return normalized_images, one_hot_labels, new_labels # Return new_labels for verification
+    return normalized_images, one_hot_labels, new_labels # return new_labels for verification
+
+# Batch Normalization Functions
+def batchnorm_forward(Z, gamma, beta, running_mean, running_variance, epsilon, momentum=0.9, training=True):
+    """
+    Forward pass for Batch Normalization.
+    Z: input to BN layer (pre-activation, output from linear layer)
+    gamma, beta: learnable parameters
+    running_mean, running_variance: for inference
+    epsilon: small constant for numerical stability
+    momentum: for updating running_mean/variance
+    training: boolean, True for training mode, False for inference mode
+    """
+    if training:
+        mean = np.mean(Z, axis=0, keepdims=True)
+        variance = np.var(Z, axis=0, keepdims=True)
+
+        Z_hat = (Z - mean) / np.sqrt(variance + epsilon)
+        BN_output = gamma * Z_hat + beta
+
+        # Update running statistics (for inference)
+        running_mean = momentum * running_mean + (1 - momentum) * mean
+        running_variance = momentum * running_variance + (1 - momentum) * variance
+
+        # Cache values needed for backward pass
+        cache = (Z, Z_hat, mean, variance, gamma, epsilon)
+        return BN_output, running_mean, running_variance, cache
+    else:
+        # Use running statistics for inference
+        Z_hat = (Z - running_mean) / np.sqrt(running_variance + epsilon)
+        BN_output = gamma * Z_hat + beta
+        return BN_output, running_mean, running_variance, None # no cache needed for inference
+
+def batchnorm_backward(d_out, cache):
+    """
+    Backward pass for Batch Normalization.
+    d_out: gradient flowing into BN layer from subsequent layer
+    cache: cached values from forward pass
+    """
+    Z, Z_hat, mean, variance, gamma, epsilon = cache
+    N = Z.shape[0]
+
+    # Gradient for beta
+    d_beta = np.sum(d_out, axis=0, keepdims=True)
+    # Gradient for gamma
+    d_gamma = np.sum(d_out * Z_hat, axis=0, keepdims=True)
+
+    # Gradient for Z_hat
+    d_Z_hat = d_out * gamma
+
+    # Gradient for variance
+    d_variance = np.sum(d_Z_hat * (Z - mean) * -0.5 * np.power(variance + epsilon, -1.5), axis=0, keepdims=True)
+    
+    # Gradient for mean
+    d_mean = np.sum(d_Z_hat * -1 / np.sqrt(variance + epsilon), axis=0, keepdims=True) + \
+             d_variance * np.sum(-2 * (Z - mean), axis=0, keepdims=True) / N
+
+    # Gradient for Z
+    d_Z = d_Z_hat / np.sqrt(variance + epsilon) + \
+          d_variance * 2 * (Z - mean) / N + \
+          d_mean / N
+
+    return d_Z, d_gamma, d_beta
 
 class MLP:
     def __init__(self, layer_sizes):
-        """
-        Initializes the Multilayer Perceptron.
-
-        Args:
-            layer_sizes (list): A list of integers specifying the number of
-                                 nodes in each layer, including input and output.
-                                 Example: [input_dim, hidden1_dim, hidden2_dim, output_dim]
-        """
         self.layer_sizes = layer_sizes
         self.num_layers = len(layer_sizes)
         self.weights = {} # dictionary holding weight matrices
         self.biases = {}  # dictionary holding bias vectors
+        self.gamma = {} # learnable scaling for Batch Norm
+        self.beta = {} # learnable shifting for Batch Norm
+        self.running_mean = {} # for inference
+        self.running_variance = {}
+
+        self.epsilon = 1e-5 # epsilon for numerical stability in Batch Norm
 
         # Initialize weights and biases
         for i in range(self.num_layers - 1):
             input_dim = layer_sizes[i]
             output_dim = layer_sizes[i+1]
 
-            # He Initialization (suitable for ReLU)
+            # He Initialization
             self.weights[f'W{i+1}'] = np.random.randn(input_dim, output_dim) * np.sqrt(2. / input_dim)
             self.biases[f'b{i+1}'] = np.zeros((1, output_dim))
+
+            # Initialize Batch Normalization parameters for hidden layers
+            if i < self.num_layers - 2: # apply BN to all hidden layers
+                self.gamma[f'gamma{i+1}'] = np.ones((1, output_dim))
+                self.beta[f'beta{i+1}'] = np.zeros((1, output_dim))
+
+                # Running statistics for inference
+                self.running_mean[f'mean{i+1}'] = np.zeros((1, output_dim))
+                self.running_variance[f'var{i+1}'] = np.ones((1, output_dim))
 
             print(f"Layer {i+1} (Input: {input_dim}, Output: {output_dim}):")
             print(f"  Weights W{i+1} shape: {self.weights[f'W{i+1}'].shape}")
             print(f"  Biases b{i+1} shape: {self.biases[f'b{i+1}'].shape}")
+            if i < self.num_layers - 2:
+                print(f" Gamma gamma{i+1} shape: {self.gamma[f'gamma{i+1}'].shape}")
+                print(f" Beta beta{i+1} shape: {self.beta[f'beta{i+1}'].shape}")
 
-    def forward_pass(self, X):
+    def forward_pass(self, X, training=True):
         """
         Performs the forward pass through the network.
 
         Args:
             X (np.array): Input data (batch_size, input_dim).
+            training (bool): If True, use training mode (e.g., for Batch Norm, Dropout).
 
         Returns:
-            np.array: Predicted probabilities (batch_size, output_dim).
-            dict: A dictionary storing activations and pre-activations (Z values)
-                  for each layer, needed for backpropagation.
+            tuple: (predictions, activations_cache, pre_activations_cache, bn_caches)
         """
-        activations = {'A0': X}
-        pre_activations = {}
+        activations = {'A0': X} # A0 is the input layer's activation
+        pre_activations = {} # Z values before activation
+        bn_caches = {} # cache for Batch Norm backward pass
 
-        # Loop through hidden layers
-        for i in range(1, self.num_layers - 1): # iterate up to the second to last layer (hidden layers)
-            Z = activations[f'A{i-1}'] @ self.weights[f'W{i}'] + self.biases[f'b{i}']
+        A = X
+        for i in range(1, self.num_layers): # from first hidden layer to output layer
+            W = self.weights[f'W{i}']
+            b = self.biases[f'b{i}']
+
+            Z = A @ W + b # linear transformation
+
             pre_activations[f'Z{i}'] = Z
 
-            # Apply ReLU activation for hidden layers
-            A = relu(Z)
+            if i < self.num_layers - 1: # apply ReLU and BN for hidden layers
+                # Apply Batch Normalisation
+                if f'gamma{i}' in self.gamma: # check if BN parameters exist for this layer
+                    Z_bn, self.running_mean[f'mean{i}'], self.running_variance[f'var{i}'], bn_cache = \
+                        batchnorm_forward(Z, self.gamma[f'gamma{i}'], self.beta[f'beta{i}'],
+                                          self.running_mean[f'mean{i}'], self.running_variance[f'var{i}'],
+                                          self.epsilon, training=training)
+                    bn_caches[f'BN{i}'] = bn_cache
+                    A = relu(Z_bn)
+                else: # no Batch Norm, just ReLU
+                    A = relu(Z)
+            else: # output layer
+                A = softmax(Z)
+            
             activations[f'A{i}'] = A
+        predictions = A # final output from the network
 
-        # Calculate Z for output layer
-        Z_out = activations[f'A{self.num_layers-2}'] @ self.weights[f'W{self.num_layers-1}'] + \
-                self.biases[f'b{self.num_layers-1}']
-        pre_activations[f'Z{self.num_layers-1}'] = Z_out
+        return predictions, activations, pre_activations, bn_caches
 
-        # Apply Softmax activation for the output layer
-        A_out = softmax(Z_out)
-        activations[f'A{self.num_layers-1}'] = A_out # store final predictions as A_out
 
-        return A_out, activations, pre_activations
-
-    def backward_pass(self, X, Y_true, activations, pre_activations):
+    def backward_pass(self, X, Y_true, activations, pre_activations, bn_caches):
         """
         Performs the backward pass (backpropagation) to compute gradients.
 
@@ -197,16 +279,17 @@ class MLP:
             Y_true (np.array): One-hot encoded true labels (batch_size, output_dim).
             activations (dict): Dictionary of activations (A values) from forward pass.
             pre_activations (dict): Dictionary of pre-activations (Z values) from forward pass.
+            bn_caches (dict): Dictionary of Batch Normalization caches from forward pass.
 
         Returns:
-            dict: A dictionary storing gradients for weights (dW) and biases (db).
+            dict: A dictionary storing gradients for weights (dW), biases (db), gamma (d_gamma), and beta (d_beta).
         """
         grads = {}
         batch_size = X.shape[0]
 
         # Start backpropagation from the output layer
         dZ = cross_entropy_loss_derivative(Y_true, activations[f'A{self.num_layers-1}'])
-        dZ = dZ * batch_size
+        dZ = dZ * batch_size # rescale dZ to sum of gradients before averaging in update_parameters
 
         # Output Layer (last layer) gradients
         grads[f'dW{self.num_layers-1}'] = activations[f'A{self.num_layers-2}'].T @ dZ
@@ -217,7 +300,15 @@ class MLP:
 
         # Loop backwards through hidden layers
         for i in range(self.num_layers - 2, 0, -1): # from last hidden layer down to first hidden layer
-            dZ = dA_prev * relu_derivative(pre_activations[f'Z{i}'])
+            dZ_after_relu_deriv = dA_prev * relu_derivative(pre_activations[f'Z{i}'])
+
+            # If Batch Normalization was applied to this layer, backpropagate through it
+            if f'BN{i}' in bn_caches:
+                dZ, d_gamma, d_beta = batchnorm_backward(dZ_after_relu_deriv, bn_caches[f'BN{i}'])
+                grads[f'd_gamma{i}'] = d_gamma
+                grads[f'd_beta{i}'] = d_beta
+            else:
+                dZ = dZ_after_relu_deriv # if no BN, dZ is just dZ_relu
 
             # Gradients for weights and biases of current layer
             grads[f'dW{i}'] = activations[f'A{i-1}'].T @ dZ
@@ -226,16 +317,18 @@ class MLP:
             # Propagate error further backwards
             if i > 1: # if not the first hidden layer (input layer doesn't have gradients for its 'weights')
                 dA_prev = dZ @ self.weights[f'W{i}'].T
+            else:
+                pass
 
         return grads
 
     def update_parameters(self, grads, learning_rate, batch_size):
         """
-        Updates weights and biases using Stochastic Gradient Descent.
+        Updates weights, biases, gamma, and beta using Stochastic Gradient Descent.
 
         Args:
-            grads (dict): Dictionary of gradients (dW, db) from backward pass.
-            learning_rate (float): The learning rate for parameter updates.
+            grads (dict): Dictionary of gradients (dW, db, d_gamma, d_beta).
+            learning_rate (float): The learning rate.
             batch_size (int): Number of samples in the current batch.
         """
         for i in range(1, self.num_layers):
@@ -243,10 +336,16 @@ class MLP:
             # we divide by batch_size to get the average gradient, then multiply by learning rate.
             self.weights[f'W{i}'] -= learning_rate * (grads[f'dW{i}'] / batch_size)
             self.biases[f'b{i}'] -= learning_rate * (grads[f'db{i}'] / batch_size)
+
+            # Update Batch Norm parameters if they exist for this layer
+            if f'gamma{i}' in self.gamma:
+                self.gamma[f'gamma{i}'] -= learning_rate * (grads[f'd_gamma{i}'] / batch_size)
+                self.beta[f'beta{i}'] -= learning_rate * (grads[f'd_beta{i}'] / batch_size)
     
     def evaluate(self, X, Y_true_one_hot):
         """
         Evaluates the model on given data, calculating loss and accuracy.
+        Sets training=False for inference mode (e.g., uses running_mean/var for BN).
 
         Args:
             X (np.array): Input data (N, input_dim).
@@ -255,7 +354,8 @@ class MLP:
         Returns:
             tuple: (loss, accuracy)
         """
-        predictions, _, _ = self.forward_pass(X)
+        # Call forward_pass in inference mode
+        predictions, _, _, _ = self.forward_pass(X, training=False)
         loss = cross_entropy_loss(Y_true_one_hot, predictions)
 
         predicted_classes = np.argmax(predictions, axis=1)
@@ -305,7 +405,7 @@ class MLP:
                     continue
 
                 # Forward pass
-                predictions, activations_cache, pre_activations_cache = self.forward_pass(X_batch)
+                predictions, activations_cache, pre_activations_cache, bn_caches = self.forward_pass(X_batch, training=True)
 
                 # Calculate loss and accuracy for the current batch
                 batch_loss = cross_entropy_loss(Y_batch_one_hot, predictions)
@@ -317,7 +417,7 @@ class MLP:
                 epoch_train_accuracies.append(batch_accuracy)
 
                 # Backward pass
-                grads = self.backward_pass(X_batch, Y_batch_one_hot, activations_cache, pre_activations_cache)
+                grads = self.backward_pass(X_batch, Y_batch_one_hot, activations_cache, pre_activations_cache, bn_caches)
 
                 # Update parameters
                 self.update_parameters(grads, learning_rate, X_batch.shape[0])
@@ -405,24 +505,21 @@ if __name__ == "__main__":
     print("\nData loading and preprocessing complete!")
 
     # MLP Initialization
-    print("\n--- MLP Initialization ---")
+    print("\n--- Deep MLP Initialization ---")
     input_dim = X_train.shape[1]
     output_dim = Y_train_one_hot.shape[1]
     
-    # 3 hidden layers
-    hidden_layer_1_nodes = 512
-    hidden_layer_2_nodes = 256
-    hidden_layer_3_nodes = 128
+    # Deep model architecture (10 layers, 1 input + 8 hidden layers + 1 output)
+    deep_mlp_architecture = [input_dim, 512, 512, 256, 256, 128, 128, 64, 64, output_dim]
     
-    mlp_architecture = [input_dim, hidden_layer_1_nodes, hidden_layer_2_nodes, hidden_layer_3_nodes, output_dim]
-    print(f"MLP Architecture (nodes per layer): {mlp_architecture}")
-    model = MLP(mlp_architecture)
-    print("MLP model initialized successfully!")
+    print(f"Deep MLP Architecture (nodes per layer): {deep_mlp_architecture}")
+    model = MLP(deep_mlp_architecture)
+    print("Deep MLP model initialized successfully!")
 
     # Training Parameters
-    epochs = 50 # testing with 50 (will probabbly need more)
+    epochs = 100 # testing with 50 (will probabbly need more)
     batch_size = 64
-    learning_rate = 0.01
+    learning_rate = 0.005
     
     # Train the model
     history = model.train(X_train, Y_train_one_hot, X_val, Y_val_one_hot,
@@ -457,7 +554,7 @@ if __name__ == "__main__":
     plt.grid(True)
 
     plt.tight_layout()
-    plt.savefig('training_history_plot.png')
+    plt.savefig('deep_model_training_history_plot.png')
     plt.close()
 
     print("Training history plot saved as 'training_history_plot.png'")
