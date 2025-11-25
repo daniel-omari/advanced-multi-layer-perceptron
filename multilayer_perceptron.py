@@ -2,28 +2,59 @@ import pickle
 import numpy as np
 import math
 import os
-import matplotlib.pyplot as plt # For optional visualization
+import matplotlib.pyplot as plt
+
+# Data Augmentation functions
+
+def random_horizontal_flip(images):
+    """
+    Applies random horizontal flips to a batch of images.
+    Images should be in (N, C*H*W) format.
+    """
+    
+    N = images.shape[0]
+    reshaped_images = images.reshape(N, 3, 32, 32)
+
+    flipped_images = np.copy(reshaped_images)
+    for i in range(N):
+        if np.random.rand() < 0.5: # 50% chance to flip
+            # Flip each color channel horizontally
+            flipped_images[i] = flipped_images[i, :, :, ::-1]
+
+    return flipped_images.reshape(N, -1) # flatten back to original (N, C*H*W) format
+
+def random_crop(images, pad_amount=4):
+    """
+    Applies random padding and then takes a random crop.
+    Images should be in (N, C*H*W) format.
+    """
+    N, D = images.shape
+    C, H, W = 3, 32, 32
+
+    # Reshape to (N, H, W, C) for easier padding with numpy.pad
+    reshaped_images = images.reshape(N, C, H, W).transpose(0, 2, 3, 1)
+
+    padded_images = np.pad(reshaped_images,
+                           ((0, 0), (pad_amount, pad_amount), (pad_amount, pad_amount), (0, 0)),
+                           mode='reflect') # 'reflect' mode pads with reflection of the vector edge
+
+    cropped_images = np.zeros_like(reshaped_images)
+    for i in range(N):
+        h_start = np.random.randint(0, 2 * pad_amount + 1) # random start for height
+        w_start = np.random.randint(0, 2 * pad_amount + 1) # random start for width
+        cropped_images[i] = padded_images[i, h_start : h_start + H, w_start : w_start + W, :]
+
+    return cropped_images.transpose(0, 3, 1, 2).reshape(N, -1)
 
 # Activations functions
 
 def relu(x):
-    """
-    ReLU activation function.
-    """
     return np.maximum(0, x)
 
 def relu_derivative(x):
-    """
-    Derivative of the ReLU activation function.
-    """
     return (x > 0).astype(np.float32)
 
 def softmax(x):
-    """
-    Softmax activation function.
-    Applies softmax to each row (sample) of the input.
-    Ensures numerical stability by subtracting the max value from x.
-    """
     # Subtract max for numerical stability
     exp_x = np.exp(x - np.max(x, axis=1, keepdims=True))
     return exp_x / np.sum(exp_x, axis=1, keepdims=True)
@@ -39,6 +70,7 @@ def cross_entropy_loss(y_true, y_pred):
     # Clip predictions to avoid log(0)
     y_pred = np.clip(y_pred, 1e-12, 1 - 1e-12)
     loss = -np.sum(y_true * np.log(y_pred)) / y_true.shape[0]
+
     return loss
 
 def cross_entropy_loss_derivative(y_true, y_pred):
@@ -59,6 +91,7 @@ def load_cifar_batch(file_path):
     """
     with open(file_path, 'rb') as fo:
         dict = pickle.load(fo, encoding='bytes')
+
     return dict
 
 def load_cifar_dataset(data_dir):
@@ -124,7 +157,7 @@ def preprocess_data(images, labels, selected_class_names, all_class_names):
     for i, label_idx in enumerate(new_labels):
         one_hot_labels[i, label_idx] = 1
 
-    return normalized_images, one_hot_labels, new_labels # return new_labels for verification
+    return normalized_images, one_hot_labels, new_labels
 
 # Batch Normalization Functions
 def batchnorm_forward(Z, gamma, beta, running_mean, running_variance, epsilon, momentum=0.9, training=True):
@@ -152,10 +185,10 @@ def batchnorm_forward(Z, gamma, beta, running_mean, running_variance, epsilon, m
         cache = (Z, Z_hat, mean, variance, gamma, epsilon)
         return BN_output, running_mean, running_variance, cache
     else:
-        # Use running statistics for inference
+        # Running statistics for inference
         Z_hat = (Z - running_mean) / np.sqrt(running_variance + epsilon)
         BN_output = gamma * Z_hat + beta
-        return BN_output, running_mean, running_variance, None # no cache needed for inference
+        return BN_output, running_mean, running_variance, None
 
 def batchnorm_backward(d_out, cache):
     """
@@ -166,25 +199,17 @@ def batchnorm_backward(d_out, cache):
     Z, Z_hat, mean, variance, gamma, epsilon = cache
     N = Z.shape[0]
 
-    # Gradient for beta
-    d_beta = np.sum(d_out, axis=0, keepdims=True)
-    # Gradient for gamma
-    d_gamma = np.sum(d_out * Z_hat, axis=0, keepdims=True)
-
-    # Gradient for Z_hat
-    d_Z_hat = d_out * gamma
-
-    # Gradient for variance
-    d_variance = np.sum(d_Z_hat * (Z - mean) * -0.5 * np.power(variance + epsilon, -1.5), axis=0, keepdims=True)
+    d_beta = np.sum(d_out, axis=0, keepdims=True) # gradient for beta
+    d_gamma = np.sum(d_out * Z_hat, axis=0, keepdims=True) # gradient for gamma
+    d_Z_hat = d_out * gamma # gradient for Z_hat
+    d_variance = np.sum(d_Z_hat * (Z - mean) * -0.5 * np.power(variance + epsilon, -1.5), axis=0, keepdims=True) # gradient for variance
     
-    # Gradient for mean
     d_mean = np.sum(d_Z_hat * -1 / np.sqrt(variance + epsilon), axis=0, keepdims=True) + \
-             d_variance * np.sum(-2 * (Z - mean), axis=0, keepdims=True) / N
-
-    # Gradient for Z
+             d_variance * np.sum(-2 * (Z - mean), axis=0, keepdims=True) / N # gradient for mean
+    
     d_Z = d_Z_hat / np.sqrt(variance + epsilon) + \
           d_variance * 2 * (Z - mean) / N + \
-          d_mean / N
+          d_mean / N # gradient for Z
 
     return d_Z, d_gamma, d_beta
 
@@ -197,8 +222,8 @@ def dropout_forward(A, dropout_rate, training):
     training: boolean, True for training mode, False for inference mode
     """
     if training:
-        # Create a mask: True where we keep a neuron, False where we drop it
-        # (1 - dropout_rate) is the probability of keeping a neuron.
+        # Create a mask: True where neuron is kept, False where its dropped
+        # (1 - dropout_rate) = the probability of neuron being kept.
         mask = (np.random.rand(*A.shape) > dropout_rate) / (1 - dropout_rate)
         # Apply mask and scale activations (inverted dropout)
         A_dropped = A * mask
@@ -206,9 +231,7 @@ def dropout_forward(A, dropout_rate, training):
         cache = mask
         return A_dropped, cache
     else:
-        # During inference, dropout is not applied.
-        # Activations are already scaled during training by (1 - dropout_rate) (inverted dropout).
-        return A, None # No cache needed for inference
+        return A, None # no cache needed for inference
 
 def dropout_backward(d_out, cache):
     """
@@ -217,7 +240,7 @@ def dropout_backward(d_out, cache):
     cache: cached mask from forward pass
     """
     mask = cache
-    # Apply the same mask to the incoming gradient
+    # Apply same mask to the incoming gradient
     d_A = d_out * mask
     return d_A
 
@@ -233,7 +256,7 @@ class MLP:
         self.running_variance = {}
         self.dropout_rate = 0.5 # default dropout rate
         self.epsilon = 1e-5 # small constant for numerical stability
-        self.weight_decay_lambda = 0.005 # weight Decay (L2 Regularization) lambda
+        self.weight_decay_lambda = 0.001 # weight Decay (L2 Regularization) lambda
 
         # Initialize weights and biases
         for i in range(self.num_layers - 1):
@@ -329,7 +352,7 @@ class MLP:
 
         # Start backpropagation from the output layer
         dZ = cross_entropy_loss_derivative(Y_true, activations[f'A{self.num_layers-1}'])
-        dZ = dZ * batch_size # rescale dZ to sum of gradients before averaging in update_parameters
+        dZ = dZ * batch_size
 
         # Output Layer (last layer) gradients
         grads[f'dW{self.num_layers-1}'] = activations[f'A{self.num_layers-2}'].T @ dZ
@@ -449,6 +472,12 @@ class MLP:
                 if X_batch.shape[0] == 0:
                     continue
 
+                # Apply Data Augmentation
+                X_batch_augmented = random_horizontal_flip(X_batch)
+                X_batch_augmented = random_crop(X_batch_augmented, pad_amount=4)
+
+                X_batch = X_batch_augmented # use augmented batch for training
+
                 # Forward pass
                 predictions, activations_cache, pre_activations_cache, bn_caches, dropout_caches = \
                     self.forward_pass(X_batch, training=True)
@@ -456,7 +485,7 @@ class MLP:
                 batch_loss = cross_entropy_loss(Y_batch_one_hot, predictions)
 
                 l2_reg_loss = 0
-                for j in range(1, self.num_layers): # Sum over all weight matrices
+                for j in range(1, self.num_layers): # sum over all weight matrices
                     l2_reg_loss += np.sum(np.square(self.weights[f'W{j}']))
 
                 batch_loss += (self.weight_decay_lambda / (2 * X_batch.shape[0])) * l2_reg_loss
@@ -566,14 +595,15 @@ if __name__ == "__main__":
     output_dim = Y_train_one_hot.shape[1]
     
     # Deep model architecture (10 layers, 1 input + 8 hidden layers + 1 output)
-    deep_mlp_architecture = [input_dim, 512, 512, 256, 256, 128, 128, 64, 64, output_dim]
+    # deep_mlp_architecture = [input_dim, 512, 512, 256, 256, 128, 128, 64, 64, output_dim] # too powerful for the data (overfitting)
+    deep_mlp_architecture = [input_dim, 256, 256, 128, 128, 64, 64, 32, 32, output_dim]
     
     print(f"Deep MLP Architecture (nodes per layer): {deep_mlp_architecture}")
     model = MLP(deep_mlp_architecture)
     print("Deep MLP model initialized successfully!")
 
     # Training Parameters
-    epochs = 100 # testing with 50 (will probabbly need more)
+    epochs = 100
     batch_size = 64
     learning_rate = 0.002
     
