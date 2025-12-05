@@ -4,6 +4,11 @@ import math
 import os
 import matplotlib.pyplot as plt
 
+# Extra libraries for auto-download of CIFAR-10 function
+# For convinience and reproducibility
+import urllib.request
+import tarfile
+
 # Data Augmentation functions
 
 def random_horizontal_flip(images):
@@ -82,6 +87,48 @@ def cross_entropy_loss_derivative(y_true, y_pred):
     y_pred: Predicted probabilities from softmax (N, num_classes)
     """
     return (y_pred - y_true) / y_true.shape[0] # divide by N for average gradient
+
+
+# CIFAR-10 Download Helper
+# Utility function to automatically download and extract the CIFAR-10 dataset if it's not found in the specified directory
+def download_and_extract_cifar10(data_folder):
+    """
+    Downloads and extracts the CIFAR-10 dataset if it's not already present.
+    """
+    cifar10_url = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
+    archive_name = os.path.join(data_folder, "cifar-10-python.tar.gz")
+    extracted_folder_name = os.path.join(data_folder, "cifar-10-batches-py")
+
+    # Check if the extracted data directory exists
+    if os.path.exists(extracted_folder_name):
+        print(f"CIFAR-10 data already extracted in '{extracted_folder_name}'. Skipping download.")
+        return
+
+    # Create data folder if it doesn't exist
+    os.makedirs(data_folder, exist_ok=True)
+
+    # Download the archive
+    if not os.path.exists(archive_name):
+        print(f"Downloading CIFAR-10 dataset from {cifar10_url}...")
+        try:
+            urllib.request.urlretrieve(cifar10_url, archive_name)
+            print(f"Download complete. Saved to '{archive_name}'")
+        except Exception as e:
+            print(f"Error downloading CIFAR-10: {e}")
+            print("Please ensure you have an active internet connection.")
+            return
+    else:
+        print(f"CIFAR-10 archive already exists at '{archive_name}'. Skipping download.")
+
+    # Extract the archive
+    print(f"Extracting CIFAR-10 dataset to '{data_folder}'...")
+    try:
+        with tarfile.open(archive_name, "r:gz") as tar:
+            tar.extractall(path=data_folder)
+        print("Extraction complete.")
+    except Exception as e:
+        print(f"Error extracting CIFAR-10: {e}")
+        print("Please ensure the downloaded file is not corrupted and try again.")
 
 # Loading functions
 
@@ -191,27 +238,27 @@ def batchnorm_forward(Z, gamma, beta, running_mean, running_variance, epsilon, m
         return BN_output, running_mean, running_variance, None
 
 def batchnorm_backward(d_out, cache):
-    """
-    Backward pass for Batch Normalization.
-    d_out: gradient flowing into BN layer from subsequent layer
-    cache: cached values from forward pass
-    """
     Z, Z_hat, mean, variance, gamma, epsilon = cache
     N = Z.shape[0]
-
-    d_beta = np.sum(d_out, axis=0, keepdims=True) # gradient for beta
-    d_gamma = np.sum(d_out * Z_hat, axis=0, keepdims=True) # gradient for gamma
-    d_Z_hat = d_out * gamma # gradient for Z_hat
-    d_variance = np.sum(d_Z_hat * (Z - mean) * -0.5 * np.power(variance + epsilon, -1.5), axis=0, keepdims=True) # gradient for variance
     
-    d_mean = np.sum(d_Z_hat * -1 / np.sqrt(variance + epsilon), axis=0, keepdims=True) + \
-             d_variance * np.sum(-2 * (Z - mean), axis=0, keepdims=True) / N # gradient for mean
+    d_beta = np.sum(d_out, axis=0, keepdims=True)
+    d_gamma = np.sum(d_out * Z_hat, axis=0, keepdims=True)
     
-    d_Z = d_Z_hat / np.sqrt(variance + epsilon) + \
-          d_variance * 2 * (Z - mean) / N + \
-          d_mean / N # gradient for Z
+    d_Z_hat = d_out * gamma
+    
+    std_inv = 1. / np.sqrt(variance + epsilon)
+    
+    # d_Z = N * d_Z_hat * std_inv - d_Z_hat * (Z - mean) * std_inv**3 * (Z - mean) - d_Z_hat * std_inv
+    d_Z_denom = 1 / (N * np.sqrt(variance + epsilon))
+    d_Z = (d_Z_hat - np.mean(d_Z_hat, axis=0, keepdims=True) - (Z - mean) * np.mean(d_Z_hat * (Z - mean), axis=0, keepdims=True) / (variance + epsilon)) * gamma * std_inv
 
-    return d_Z, d_gamma, d_beta
+    d_norm = d_Z_hat
+    d_variance = np.sum(d_norm * (Z - mean), axis=0, keepdims=True) * -0.5 * (variance + epsilon)**(-1.5)
+    d_mean = np.sum(d_norm * -std_inv, axis=0, keepdims=True) + d_variance * np.sum(-2 * (Z - mean), axis=0, keepdims=True) / N
+
+    dZ = d_norm * std_inv + d_variance * 2 * (Z - mean) / N + d_mean / N
+    
+    return dZ, d_gamma, d_beta
 
 # Dropout Functions
 def dropout_forward(A, dropout_rate, training):
@@ -381,6 +428,7 @@ class MLP:
             # Gradients for weights and biases of current layer
             grads[f'dW{i}'] = activations[f'A{i-1}'].T @ dZ
             grads[f'db{i}'] = np.sum(dZ, axis=0, keepdims=True)
+            grads[f'dW{i}'] += (self.weight_decay_lambda / batch_size) * self.weights[f'W{i}']
 
             # Propagate error further backwards
             if i > 1: # if not the first hidden layer (input layer doesn't have gradients for its 'weights')
@@ -400,8 +448,7 @@ class MLP:
             batch_size (int): Number of samples in the current batch.
         """
         for i in range(1, self.num_layers):
-            # dW and db were computed as sum of gradients over the batch so
-            # we divide by batch_size to get the average gradient, then multiply by learning rate.
+            # Update weights and biases, including L2 regularization term for weights
             self.weights[f'W{i}'] -= learning_rate * (grads[f'dW{i}'] / batch_size)
             self.biases[f'b{i}'] -= learning_rate * (grads[f'db{i}'] / batch_size)
 
@@ -501,8 +548,9 @@ class MLP:
                 # Backward pass
                 grads = self.backward_pass(X_batch, Y_batch_one_hot, activations_cache, pre_activations_cache, bn_caches, dropout_caches)
 
-                for j in range(1, self.num_layers):
-                    grads[f'dW{j}'] += (self.weight_decay_lambda / X_batch.shape[0]) * self.weights[f'W{j}']
+                # L2 regularization term for weight gradients (already added in update_parameters)
+                # for j in range(1, self.num_layers):
+                #     grads[f'dW{j}'] += (self.weight_decay_lambda / X_batch.shape[0]) * self.weights[f'W{j}']
 
                 # Update parameters
                 self.update_parameters(grads, learning_rate, X_batch.shape[0])
@@ -532,6 +580,8 @@ if __name__ == "__main__":
     
     data_dir = './cifar-10-batches-py'
     selected_class_names = ["airplane", "deer", "horse", "ship", "bird"]
+
+    download_and_extract_cifar10('./') # calls download function
 
     print("Loading full CIFAR-10 dataset...")
     train_data_full, train_labels_full, test_data_full, test_labels_full, all_class_names = \
