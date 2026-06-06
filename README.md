@@ -57,3 +57,9 @@ Or open `multilayer_perceptron.ipynb` to step through training and view the loss
 - `multilayer_perceptron.py` — main implementation
 - `multilayer_perceptron.ipynb` — notebook version with plots
 - `requirements.txt` — dependencies (NumPy, Matplotlib)
+
+## Dataset Access
+
+This project uses a five-class subset of CIFAR-10. The dataset is not included in
+the repo; download it from https://www.cs.toronto.edu/~kriz/cifar.html (or load it
+via torchvision/scikit-learn) and place the batch files in `cifar-10-batches-py/`.
