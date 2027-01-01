@@ -1,697 +1,312 @@
-import pickle
-import numpy as np
+"""A multi-layer perceptron built from scratch in NumPy, trained on five CIFAR-10 classes.
+
+Everything that learns is written by hand: the forward pass, backpropagation through
+Batch Normalisation and dropout, weight decay, momentum and the training loop.
+tests/test_mlp.py checks every gradient against a numerical estimate.
+
+    python multilayer_perceptron.py              train my best model and plot its curves
+    python experiments.py                        rerun the whole ablation study
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
 import math
-import os
-import matplotlib.pyplot as plt
-
-# Extra libraries for auto-download of CIFAR-10 function
-# For convinience and reproducibility
-import urllib.request
+import pickle
 import tarfile
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
 
-# Data Augmentation functions
+import numpy as np
 
-def random_horizontal_flip(images):
-    """
-    Applies random horizontal flips to a batch of images.
-    Images should be in (N, C*H*W) format.
-    """
-    
-    N = images.shape[0]
-    reshaped_images = images.reshape(N, 3, 32, 32)
+CLASSES = ("airplane", "deer", "horse", "ship", "bird")
+CIFAR_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
+CIFAR_MD5 = "c58f30108f718f92721af3b95e74349a"
+IMAGE_SHAPE = (3, 32, 32)
 
-    flipped_images = np.copy(reshaped_images)
-    for i in range(N):
-        if np.random.rand() < 0.5: # 50% chance to flip
-            # Flip each color channel horizontally
-            flipped_images[i] = flipped_images[i, :, :, ::-1]
 
-    return flipped_images.reshape(N, -1) # flatten back to original (N, C*H*W) format
+# ---------------------------------------------------------------- data
 
-def random_crop(images, pad_amount=4):
-    """
-    Applies random padding and then takes a random crop.
-    Images should be in (N, C*H*W) format.
-    """
-    N, D = images.shape
-    C, H, W = 3, 32, 32
+@dataclass
+class Dataset:
+    """Images flattened to (N, 3072) in [0, 1], with integer labels."""
 
-    # Reshape to (N, H, W, C) for easier padding with numpy.pad
-    reshaped_images = images.reshape(N, C, H, W).transpose(0, 2, 3, 1)
+    X_train: np.ndarray
+    y_train: np.ndarray
+    X_val: np.ndarray
+    y_val: np.ndarray
+    X_test: np.ndarray
+    y_test: np.ndarray
 
-    padded_images = np.pad(reshaped_images,
-                           ((0, 0), (pad_amount, pad_amount), (pad_amount, pad_amount), (0, 0)),
-                           mode='reflect') # 'reflect' mode pads with reflection of the vector edge
 
-    cropped_images = np.zeros_like(reshaped_images)
-    for i in range(N):
-        h_start = np.random.randint(0, 2 * pad_amount + 1) # random start for height
-        w_start = np.random.randint(0, 2 * pad_amount + 1) # random start for width
-        cropped_images[i] = padded_images[i, h_start : h_start + H, w_start : w_start + W, :]
+def download_cifar10(root: Path) -> Path:
+    """Download and extract CIFAR-10 into root unless it is already there."""
+    folder = root / "cifar-10-batches-py"
+    if folder.is_dir():
+        return folder
+    root.mkdir(parents=True, exist_ok=True)
+    archive = root / "cifar-10-python.tar.gz"
+    if not archive.exists():
+        print(f"Downloading CIFAR-10 (163 MB) from {CIFAR_URL} ...")
+        partial = archive.with_suffix(".part")
+        urllib.request.urlretrieve(CIFAR_URL, partial)
+        partial.replace(archive)
+    # The batches are pickles, which can run code when loaded, so check what was downloaded.
+    if hashlib.md5(archive.read_bytes(), usedforsecurity=False).hexdigest() != CIFAR_MD5:
+        raise RuntimeError(f"{archive} doesn't match the published checksum. Delete it and try again.")
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(root, filter="data")
+    return folder
 
-    return cropped_images.transpose(0, 3, 1, 2).reshape(N, -1)
 
-# Activations functions
+def load_dataset(root: str | Path = ".", val_fraction: float = 0.2, seed: int = 42) -> Dataset:
+    """Load the five classes, split 80/20 into training and validation. The test set is CIFAR's own."""
+    folder = download_cifar10(Path(root))
 
-def relu(x):
+    def read(name: str) -> dict:
+        with open(folder / name, "rb") as f:
+            return pickle.load(f, encoding="bytes")
+
+    names = [n.decode() for n in read("batches.meta")[b"label_names"]]
+    new_label = np.full(len(names), -1)
+    for i, name in enumerate(CLASSES):
+        new_label[names.index(name)] = i
+
+    def select(batches: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+        labels = new_label[np.concatenate([b[b"labels"] for b in batches])]
+        keep = labels >= 0
+        images = np.concatenate([b[b"data"] for b in batches])[keep]
+        return images.astype(np.float32) / 255.0, labels[keep]
+
+    X, y = select([read(f"data_batch_{i}") for i in range(1, 6)])
+    X_test, y_test = select([read("test_batch")])
+    order = np.random.default_rng(seed).permutation(len(X))
+    n_val = int(len(X) * val_fraction)
+    val, train = order[:n_val], order[n_val:]
+    return Dataset(X[train], y[train], X[val], y[val], X_test, y_test)
+
+
+def augment(X: np.ndarray, rng: np.random.Generator, pad: int = 4) -> np.ndarray:
+    """Flip half the images horizontally and shift each one by up to `pad` pixels."""
+    n = len(X)
+    c, h, w = IMAGE_SHAPE
+    images = np.pad(X.reshape(n, c, h, w), ((0, 0), (0, 0), (pad, pad), (pad, pad)), mode="reflect")
+    rows = rng.integers(0, 2 * pad + 1, n)[:, None] + np.arange(h)
+    cols = rng.integers(0, 2 * pad + 1, n)[:, None] + np.arange(w)
+    flip = rng.random(n) < 0.5
+    cols[flip] = cols[flip, ::-1]
+    # Index every image with its own rows and columns in one go instead of looping.
+    picked = images[np.arange(n)[:, None, None], :, rows[:, :, None], cols[:, None, :]]
+    return picked.transpose(0, 3, 1, 2).reshape(n, -1)
+
+
+# ---------------------------------------------------------------- layers
+
+def relu(x: np.ndarray) -> np.ndarray:
     return np.maximum(0, x)
 
-def relu_derivative(x):
-    return (x > 0).astype(np.float32)
 
-def softmax(x):
-    # Subtract max for numerical stability
-    exp_x = np.exp(x - np.max(x, axis=1, keepdims=True))
-    return exp_x / np.sum(exp_x, axis=1, keepdims=True)
-
-# Loss function
-
-def cross_entropy_loss(y_true, y_pred):
-    """
-    Categorical Cross-Entropy Loss function.
-    y_true: One-hot encoded true labels (N, num_classes)
-    y_pred: Predicted probabilities from softmax (N, num_classes)
-    """
-    # Clip predictions to avoid log(0)
-    y_pred = np.clip(y_pred, 1e-12, 1 - 1e-12)
-    loss = -np.sum(y_true * np.log(y_pred)) / y_true.shape[0]
-
-    return loss
-
-def cross_entropy_loss_derivative(y_true, y_pred):
-    """
-    Derivative of Categorical Cross-Entropy Loss with respect to softmax inputs (logits).
-    This derivative is combined with the softmax derivative for computational efficiency
-    and numerical stability.
-    y_true: One-hot encoded true labels (N, num_classes)
-    y_pred: Predicted probabilities from softmax (N, num_classes)
-    """
-    return (y_pred - y_true) / y_true.shape[0] # divide by N for average gradient
+def softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - x.max(axis=1, keepdims=True))  # subtract the max so exp can't overflow
+    return e / e.sum(axis=1, keepdims=True)
 
 
-# CIFAR-10 Download Helper
-# Utility function to automatically download and extract the CIFAR-10 dataset if it's not found in the specified directory
-def download_and_extract_cifar10(data_folder):
-    """
-    Downloads and extracts the CIFAR-10 dataset if it's not already present.
-    """
-    cifar10_url = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
-    archive_name = os.path.join(data_folder, "cifar-10-python.tar.gz")
-    extracted_folder_name = os.path.join(data_folder, "cifar-10-batches-py")
+def cross_entropy(probs: np.ndarray, y: np.ndarray) -> float:
+    return float(-np.mean(np.log(np.clip(probs[np.arange(len(y)), y], 1e-12, 1.0))))
 
-    # Check if the extracted data directory exists
-    if os.path.exists(extracted_folder_name):
-        print(f"CIFAR-10 data already extracted in '{extracted_folder_name}'. Skipping download.")
-        return
 
-    # Create data folder if it doesn't exist
-    os.makedirs(data_folder, exist_ok=True)
+def batchnorm_forward(Z, gamma, beta, eps):
+    mean, var = Z.mean(axis=0), Z.var(axis=0)
+    std_inv = 1.0 / np.sqrt(var + eps)
+    Z_hat = (Z - mean) * std_inv
+    return gamma * Z_hat + beta, mean, var, (Z_hat, std_inv, gamma)
 
-    # Download the archive
-    if not os.path.exists(archive_name):
-        print(f"Downloading CIFAR-10 dataset from {cifar10_url}...")
-        try:
-            urllib.request.urlretrieve(cifar10_url, archive_name)
-            print(f"Download complete. Saved to '{archive_name}'")
-        except Exception as e:
-            print(f"Error downloading CIFAR-10: {e}")
-            print("Please ensure you have an active internet connection.")
-            return
-    else:
-        print(f"CIFAR-10 archive already exists at '{archive_name}'. Skipping download.")
-
-    # Extract the archive
-    print(f"Extracting CIFAR-10 dataset to '{data_folder}'...")
-    try:
-        with tarfile.open(archive_name, "r:gz") as tar:
-            tar.extractall(path=data_folder)
-        print("Extraction complete.")
-    except Exception as e:
-        print(f"Error extracting CIFAR-10: {e}")
-        print("Please ensure the downloaded file is not corrupted and try again.")
-
-# Loading functions
-
-def load_cifar_batch(file_path):
-    """
-    Loads a single CIFAR-10 batch file.
-    """
-    with open(file_path, 'rb') as fo:
-        dict = pickle.load(fo, encoding='bytes')
-
-    return dict
-
-def load_cifar_dataset(data_dir):
-    """
-    Loads the entire CIFAR-10 dataset (training and test).
-    """
-    train_data = []
-    train_labels = []
-
-    # Load the training batches
-    for i in range(1, 6):
-        batch_path = os.path.join(data_dir, f'data_batch_{i}')
-        batch_dict = load_cifar_batch(batch_path)
-        train_data.append(batch_dict[b'data'])
-        train_labels.extend(batch_dict[b'labels'])
-
-    train_data = np.vstack(train_data)
-    train_labels = np.array(train_labels)
-
-    # Load test batch
-    test_path = os.path.join(data_dir, 'test_batch')
-    test_dict = load_cifar_batch(test_path)
-    test_data = test_dict[b'data']
-    test_labels = np.array(test_dict[b'labels'])
-
-    # Load meta data to get class names
-    meta_path = os.path.join(data_dir, 'batches.meta')
-    meta_dict = load_cifar_batch(meta_path)
-    class_names = [name.decode('utf-8') for name in meta_dict[b'label_names']]
-
-    return train_data, train_labels, test_data, test_labels, class_names
-
-def preprocess_data(images, labels, selected_class_names, all_class_names):
-    """
-    Filters images and labels for selected classes, normalizes, flattens,
-    and one-hot encodes labels.
-    """
-    # Map class names to their original integer IDs
-    selected_class_ids = [all_class_names.index(name) for name in selected_class_names]
-
-    # Filter data for selected classes
-    filtered_images = []
-    filtered_labels_original_ids = []
-
-    for i in range(len(labels)):
-        if labels[i] in selected_class_ids:
-            filtered_images.append(images[i])
-            filtered_labels_original_ids.append(labels[i])
-
-    filtered_images = np.array(filtered_images)
-    filtered_labels_original_ids = np.array(filtered_labels_original_ids)
-
-    # Map original filtered IDs to new sequential IDs (0 to N-1)
-    original_id_to_new_id = {original_id: new_id for new_id, original_id in enumerate(selected_class_ids)}
-    new_labels = np.array([original_id_to_new_id[original_id] for original_id in filtered_labels_original_ids])
-
-    # Normalize images to [0, 1]
-    normalized_images = filtered_images.astype(np.float32) / 255.0
-
-    # One-hot encode labels
-    num_classes = len(selected_class_names)
-    one_hot_labels = np.zeros((len(new_labels), num_classes))
-    for i, label_idx in enumerate(new_labels):
-        one_hot_labels[i, label_idx] = 1
-
-    return normalized_images, one_hot_labels, new_labels
-
-# Batch Normalization Functions
-def batchnorm_forward(Z, gamma, beta, running_mean, running_variance, epsilon, momentum=0.9, training=True):
-    """
-    Forward pass for Batch Normalization.
-    Z: input to BN layer (pre-activation, output from linear layer)
-    gamma, beta: learnable parameters
-    running_mean, running_variance: for inference
-    epsilon: small constant for numerical stability
-    momentum: for updating running_mean/variance
-    training: boolean, True for training mode, False for inference mode
-    """
-    if training:
-        mean = np.mean(Z, axis=0, keepdims=True)
-        variance = np.var(Z, axis=0, keepdims=True)
-
-        Z_hat = (Z - mean) / np.sqrt(variance + epsilon)
-        BN_output = gamma * Z_hat + beta
-
-        # Update running statistics (for inference)
-        running_mean = momentum * running_mean + (1 - momentum) * mean
-        running_variance = momentum * running_variance + (1 - momentum) * variance
-
-        # Cache values needed for backward pass
-        cache = (Z, Z_hat, mean, variance, gamma, epsilon)
-        return BN_output, running_mean, running_variance, cache
-    else:
-        # Running statistics for inference
-        Z_hat = (Z - running_mean) / np.sqrt(running_variance + epsilon)
-        BN_output = gamma * Z_hat + beta
-        return BN_output, running_mean, running_variance, None
 
 def batchnorm_backward(d_out, cache):
-    Z, Z_hat, mean, variance, gamma, epsilon = cache
-    N = Z.shape[0]
-    
-    d_beta = np.sum(d_out, axis=0, keepdims=True)
-    d_gamma = np.sum(d_out * Z_hat, axis=0, keepdims=True)
-    
-    d_Z_hat = d_out * gamma
-    
-    std_inv = 1. / np.sqrt(variance + epsilon)
-    
-    # d_Z = N * d_Z_hat * std_inv - d_Z_hat * (Z - mean) * std_inv**3 * (Z - mean) - d_Z_hat * std_inv
-    d_Z_denom = 1 / (N * np.sqrt(variance + epsilon))
-    d_Z = (d_Z_hat - np.mean(d_Z_hat, axis=0, keepdims=True) - (Z - mean) * np.mean(d_Z_hat * (Z - mean), axis=0, keepdims=True) / (variance + epsilon)) * gamma * std_inv
+    """Gradients for Z, gamma and beta. The mean and variance depend on Z too, which gives
+    the two correction terms in dZ."""
+    Z_hat, std_inv, gamma = cache
+    d_hat = d_out * gamma
+    dZ = std_inv * (d_hat - d_hat.mean(axis=0) - Z_hat * (d_hat * Z_hat).mean(axis=0))
+    return dZ, (d_out * Z_hat).sum(axis=0), d_out.sum(axis=0)
 
-    d_norm = d_Z_hat
-    d_variance = np.sum(d_norm * (Z - mean), axis=0, keepdims=True) * -0.5 * (variance + epsilon)**(-1.5)
-    d_mean = np.sum(d_norm * -std_inv, axis=0, keepdims=True) + d_variance * np.sum(-2 * (Z - mean), axis=0, keepdims=True) / N
 
-    dZ = d_norm * std_inv + d_variance * 2 * (Z - mean) / N + d_mean / N
-    
-    return dZ, d_gamma, d_beta
-
-# Dropout Functions
-def dropout_forward(A, dropout_rate, training):
-    """
-    Forward pass for Dropout.
-    A: input activations to dropout layer
-    dropout_rate: probability of setting an activation to zero
-    training: boolean, True for training mode, False for inference mode
-    """
-    if training:
-        # Create a mask: True where neuron is kept, False where its dropped
-        # (1 - dropout_rate) = the probability of neuron being kept.
-        mask = (np.random.rand(*A.shape) > dropout_rate) / (1 - dropout_rate)
-        # Apply mask and scale activations (inverted dropout)
-        A_dropped = A * mask
-        # Cache mask for backward pass
-        cache = mask
-        return A_dropped, cache
-    else:
-        return A, None # no cache needed for inference
-
-def dropout_backward(d_out, cache):
-    """
-    Backward pass for Dropout.
-    d_out: gradient flowing into dropout layer from subsequent layer
-    cache: cached mask from forward pass
-    """
-    mask = cache
-    # Apply same mask to the incoming gradient
-    d_A = d_out * mask
-    return d_A
+# ---------------------------------------------------------------- network
 
 class MLP:
-    def __init__(self, layer_sizes):
-        self.layer_sizes = layer_sizes
-        self.num_layers = len(layer_sizes)
-        self.weights = {} # dictionary holding weight matrices
-        self.biases = {}  # dictionary holding bias vectors
-        self.gamma = {} # learnable scaling for Batch Norm
-        self.beta = {} # learnable shifting for Batch Norm
-        self.running_mean = {} # for inference
-        self.running_variance = {}
-        self.dropout_rate = 0.5 # default dropout rate
-        self.epsilon = 1e-5 # small constant for numerical stability
-        self.weight_decay_lambda = 0.001 # weight Decay (L2 Regularization) lambda
+    """Fully connected network. Each hidden layer is Linear -> [BatchNorm] -> ReLU -> [Dropout]."""
 
-        # Initialize weights and biases
-        for i in range(self.num_layers - 1):
-            input_dim = layer_sizes[i]
-            output_dim = layer_sizes[i+1]
+    def __init__(self, sizes, batch_norm=False, dropout=0.0, weight_decay=0.0, momentum=0.0,
+                 seed=42, dtype=np.float32):
+        self.sizes = list(sizes)
+        self.depth = len(self.sizes) - 1  # number of weight matrices
+        self.batch_norm = batch_norm
+        self.dropout = dropout
+        self.weight_decay = weight_decay
+        self.momentum = momentum
+        self.eps = 1e-5
+        self.rng = np.random.default_rng(seed)
+        self.params: dict[str, np.ndarray] = {}
+        self.running: dict[str, np.ndarray] = {}  # BatchNorm statistics used at inference
+        for i, (n_in, n_out) in enumerate(zip(self.sizes, self.sizes[1:]), start=1):
+            he = np.sqrt(2.0 / n_in)  # He initialisation, made for ReLU
+            self.params[f"W{i}"] = (self.rng.standard_normal((n_in, n_out)) * he).astype(dtype)
+            self.params[f"b{i}"] = np.zeros(n_out, dtype)
+            if batch_norm and i < self.depth:
+                self.params[f"gamma{i}"] = np.ones(n_out, dtype)
+                self.params[f"beta{i}"] = np.zeros(n_out, dtype)
+                self.running[f"mean{i}"] = np.zeros(n_out, dtype)
+                self.running[f"var{i}"] = np.ones(n_out, dtype)
+        self.velocity = {k: np.zeros_like(v) for k, v in self.params.items()}
 
-            # He Initialization for weights
-            limit = np.sqrt(2 / input_dim)
-            self.weights[f'W{i+1}'] = np.random.randn(input_dim, output_dim) * np.sqrt(2. / input_dim)
-            self.biases[f'b{i+1}'] = np.zeros((1, output_dim))
+    def forward(self, X, training=False):
+        """Return class probabilities and what backward() needs (None at inference)."""
+        p, A, cache = self.params, X, []
+        for i in range(1, self.depth):
+            A_in = A
+            Z = A_in @ p[f"W{i}"] + p[f"b{i}"]
+            bn = mask = None
+            if self.batch_norm and training:
+                Z, mean, var, bn = batchnorm_forward(Z, p[f"gamma{i}"], p[f"beta{i}"], self.eps)
+                for name, value in (("mean", mean), ("var", var)):
+                    self.running[f"{name}{i}"] = 0.9 * self.running[f"{name}{i}"] + 0.1 * value
+            elif self.batch_norm:
+                Z_hat = (Z - self.running[f"mean{i}"]) / np.sqrt(self.running[f"var{i}"] + self.eps)
+                Z = p[f"gamma{i}"] * Z_hat + p[f"beta{i}"]
+            A = relu(Z)
+            if self.dropout and training:
+                # Inverted dropout: scale up what is kept so inference needs no change.
+                mask = (self.rng.random(A.shape) >= self.dropout).astype(A.dtype) / (1 - self.dropout)
+                A = A * mask
+            cache.append((A_in, Z, bn, mask))
+        probs = softmax(A @ p[f"W{self.depth}"] + p[f"b{self.depth}"])
+        cache.append(A)
+        return probs, (cache if training else None)
 
-            # Initialize Batch Normalization parameters for hidden layers
-            if i < self.num_layers - 2: # apply BN to all hidden layers
-                self.gamma[f'gamma{i+1}'] = np.ones((1, output_dim))
-                self.beta[f'beta{i+1}'] = np.zeros((1, output_dim))
+    def loss(self, probs, y) -> float:
+        """Mean cross-entropy plus the L2 penalty on every weight matrix."""
+        l2 = sum(float(np.sum(self.params[f"W{i}"] ** 2)) for i in range(1, self.depth + 1))
+        return cross_entropy(probs, y) + 0.5 * self.weight_decay * l2
 
-                # Running statistics for inference
-                self.running_mean[f'mean{i+1}'] = np.zeros((1, output_dim))
-                self.running_variance[f'var{i+1}'] = np.ones((1, output_dim))
-
-            print(f"Layer {i+1} (Input: {input_dim}, Output: {output_dim}):")
-            print(f"  Weights W{i+1} shape: {self.weights[f'W{i+1}'].shape}")
-            print(f"  Biases b{i+1} shape: {self.biases[f'b{i+1}'].shape}")
-            if i < self.num_layers - 2:
-                print(f" Gamma gamma{i+1} shape: {self.gamma[f'gamma{i+1}'].shape}")
-                print(f" Beta beta{i+1} shape: {self.beta[f'beta{i+1}'].shape}")
-
-    def forward_pass(self, X, training=True):
-        """
-        Performs the forward pass through the network with Batch Norm and Dropout.
-
-        Args:
-            X (np.array): Input data (batch_size, input_dim).
-            training (bool): If True, use training mode (e.g., for Batch Norm, Dropout).
-
-        Returns:
-            tuple: (predictions, activations_cache, pre_activations_cache, bn_caches, dropout_caches)
-        """
-        activations = {'A0': X} # A0 is the input layer's activation
-        pre_activations = {} # Z values before activation
-        bn_caches = {} # cache for Batch Norm backward pass
-        dropout_caches = {} # cache for Dropout backward pass
-
-        A = X
-        for i in range(1, self.num_layers): # from first hidden layer to output layer
-            W = self.weights[f'W{i}']
-            b = self.biases[f'b{i}']
-
-            Z = A @ W + b # linear transformation
-            pre_activations[f'Z{i}'] = Z
-
-            if i < self.num_layers - 1: # apply ReLU and BN for hidden layers
-                # Apply Batch Normalisation if configured
-                if f'gamma{i}' in self.gamma: # check if BN parameters exist for this layer
-                    Z_bn, self.running_mean[f'mean{i}'], self.running_variance[f'var{i}'], bn_cache = \
-                        batchnorm_forward(Z, self.gamma[f'gamma{i}'], self.beta[f'beta{i}'],
-                                          self.running_mean[f'mean{i}'], self.running_variance[f'var{i}'],
-                                          self.epsilon, training=training)
-                    bn_caches[f'BN{i}'] = bn_cache
-                    A = relu(Z_bn)
-                else: # no Batch Norm, just ReLU
-                    A = relu(Z)
-
-                    # Apply Dropout to hidden layer activations
-                    A, dropout_cache = dropout_forward(A, self.dropout_rate, training)
-                    dropout_caches[f'D{i}'] = dropout_cache
-            else: # output layer
-                A = softmax(Z)
-            
-            activations[f'A{i}'] = A
-        predictions = A # final output from the network
-
-        return predictions, activations, pre_activations, bn_caches, dropout_caches
-
-
-    def backward_pass(self, X, Y_true, activations, pre_activations, bn_caches, dropout_caches):
-        """
-        Performs the backward pass (backpropagation) to compute gradients.
-
-        Args:
-            X (np.array): Input data (batch_size, input_dim).
-            Y_true (np.array): One-hot encoded true labels (batch_size, output_dim).
-            activations (dict): Dictionary of activations (A values) from forward pass.
-            pre_activations (dict): Dictionary of pre-activations (Z values) from forward pass.
-            bn_caches (dict): Dictionary of Batch Normalization caches from forward pass.
-            dropout_caches (dict): Dictionary of Dropout caches from forward pass.
-
-        Returns:
-            dict: A dictionary storing gradients for weights (dW), biases (db), gamma (d_gamma), and beta (d_beta).
-        """
-        grads = {}
-        batch_size = X.shape[0]
-
-        # Start backpropagation from the output layer
-        dZ = cross_entropy_loss_derivative(Y_true, activations[f'A{self.num_layers-1}'])
-        dZ = dZ * batch_size
-
-        # Output Layer (last layer) gradients
-        grads[f'dW{self.num_layers-1}'] = activations[f'A{self.num_layers-2}'].T @ dZ
-        grads[f'db{self.num_layers-1}'] = np.sum(dZ, axis=0, keepdims=True)
-
-        # Propagate error backwards to the previous layer's activations
-        dA_prev = dZ @ self.weights[f'W{self.num_layers-1}'].T
-
-        # Loop backwards through hidden layers
-        for i in range(self.num_layers - 2, 0, -1): # from last hidden layer down to first hidden layer
-            
-            if f'D{i}' in dropout_caches:
-                dA_prev = dropout_backward(dA_prev, dropout_caches[f'D{i}'])
-            
-            # Gradient through ReLU
-            dZ_relu = dA_prev * relu_derivative(pre_activations[f'Z{i}'])
-
-            # If Batch Normalization was applied to this layer, backpropagate through it
-            if f'BN{i}' in bn_caches:
-                dZ, d_gamma, d_beta = batchnorm_backward(dZ_relu, bn_caches[f'BN{i}'])
-                grads[f'd_gamma{i}'] = d_gamma
-                grads[f'd_beta{i}'] = d_beta
-            else:
-                dZ = dZ_relu # if no BN, dZ is just dZ_relu
-
-            # Gradients for weights and biases of current layer
-            grads[f'dW{i}'] = activations[f'A{i-1}'].T @ dZ
-            grads[f'db{i}'] = np.sum(dZ, axis=0, keepdims=True)
-            grads[f'dW{i}'] += (self.weight_decay_lambda / batch_size) * self.weights[f'W{i}']
-
-            # Propagate error further backwards
-            if i > 1: # if not the first hidden layer (input layer doesn't have gradients for its 'weights')
-                dA_prev = dZ @ self.weights[f'W{i}'].T
-            else:
-                pass
-
+    def backward(self, probs, y, cache) -> dict[str, np.ndarray]:
+        """Backpropagation: gradients of loss() for every parameter."""
+        p, grads = self.params, {}
+        dZ = probs.copy()  # softmax and cross-entropy together simplify to (p - y) / N
+        dZ[np.arange(len(y)), y] -= 1
+        dZ /= len(y)
+        A_in = cache[-1]
+        for i in range(self.depth, 0, -1):
+            if i < self.depth:
+                A_in, Z, bn, mask = cache[i - 1]
+                dA = dZ @ p[f"W{i + 1}"].T
+                if mask is not None:
+                    dA = dA * mask
+                # ReLU saw the normalised Z, so its gradient has to use the same value.
+                dZ = dA * (Z > 0)
+                if bn is not None:
+                    dZ, grads[f"gamma{i}"], grads[f"beta{i}"] = batchnorm_backward(dZ, bn)
+            grads[f"W{i}"] = A_in.T @ dZ + self.weight_decay * p[f"W{i}"]
+            grads[f"b{i}"] = dZ.sum(axis=0)
         return grads
 
-    def update_parameters(self, grads, learning_rate, batch_size):
-        """
-        Updates weights, biases, gamma, and beta using Stochastic Gradient Descent.
+    def step(self, grads, lr) -> None:
+        """Gradient descent with momentum, updating in place to avoid copying large matrices."""
+        for k, g in grads.items():
+            g *= lr
+            if not self.momentum:
+                self.params[k] -= g
+                continue
+            v = self.velocity[k]
+            v *= self.momentum
+            v -= g
+            self.params[k] += v
 
-        Args:
-            grads (dict): Dictionary of gradients (dW, db, d_gamma, d_beta).
-            learning_rate (float): The learning rate.
-            batch_size (int): Number of samples in the current batch.
-        """
-        for i in range(1, self.num_layers):
-            # Update weights and biases, including L2 regularization term for weights
-            self.weights[f'W{i}'] -= learning_rate * (grads[f'dW{i}'] / batch_size)
-            self.biases[f'b{i}'] -= learning_rate * (grads[f'db{i}'] / batch_size)
+    def evaluate(self, X, y) -> tuple[float, float]:
+        """Cross-entropy and accuracy in inference mode."""
+        probs, _ = self.forward(X)
+        return cross_entropy(probs, y), float(np.mean(probs.argmax(axis=1) == y))
 
-            # Update Batch Norm parameters if they exist for this layer
-            if f'gamma{i}' in self.gamma:
-                self.gamma[f'gamma{i}'] -= learning_rate * (grads[f'd_gamma{i}'] / batch_size)
-                self.beta[f'beta{i}'] -= learning_rate * (grads[f'd_beta{i}'] / batch_size)
-    
-    def evaluate(self, X, Y_true_one_hot):
-        """
-        Evaluates the model on given data, calculating loss and accuracy.
-        Sets training=False for inference mode (e.g., uses running_mean/var for BN).
+    def snapshot(self) -> tuple[dict, dict]:
+        return {k: v.copy() for k, v in self.params.items()}, dict(self.running)
 
-        Args:
-            X (np.array): Input data (N, input_dim).
-            Y_true_one_hot (np.array): One-hot encoded true labels (N, output_dim).
+    def restore(self, state) -> None:
+        self.params, self.running = state
 
-        Returns:
-            tuple: (loss, accuracy)
-        """
-        # Call forward_pass in inference mode
-        predictions, _, _, _, _ = self.forward_pass(X, training=False)
-        loss = cross_entropy_loss(Y_true_one_hot, predictions)
 
-        predicted_classes = np.argmax(predictions, axis=1)
-        true_classes = np.argmax(Y_true_one_hot, axis=1)
-        accuracy = np.mean(predicted_classes == true_classes)
+def train(model: MLP, data: Dataset, epochs=100, batch_size=64, lr=0.01, cosine=False,
+          augmentation=False, seed=42, log=print) -> dict:
+    """Mini-batch gradient descent. Leaves the model at its best validation epoch, so the test
+    set plays no part in choosing anything."""
+    rng = np.random.default_rng(seed)
+    history = {k: [] for k in ("train_loss", "train_acc", "val_loss", "val_acc")}
+    best, best_epoch, state = -1.0, 0, None
+    for epoch in range(1, epochs + 1):
+        rate = lr * 0.5 * (1 + math.cos(math.pi * (epoch - 1) / epochs)) if cosine else lr
+        order = rng.permutation(len(data.X_train))
+        losses, correct = 0.0, 0
+        for start in range(0, len(order), batch_size):
+            batch = order[start:start + batch_size]
+            X, y = data.X_train[batch], data.y_train[batch]
+            if augmentation:
+                X = augment(X, rng)
+            probs, cache = model.forward(X, training=True)
+            losses += cross_entropy(probs, y) * len(y)
+            correct += int(np.sum(probs.argmax(axis=1) == y))
+            model.step(model.backward(probs, y, cache), rate)
+        val_loss, val_acc = model.evaluate(data.X_val, data.y_val)
+        for k, v in zip(history, (losses / len(order), correct / len(order), val_loss, val_acc)):
+            history[k].append(float(v))
+        if val_acc > best:
+            best, best_epoch, state = val_acc, epoch, model.snapshot()
+        if log and (epoch % 10 == 0 or epoch == 1):
+            log(f"Epoch {epoch:3d}/{epochs}  train {history['train_acc'][-1]:.3f}  val {val_acc:.3f}")
+    model.restore(state)
+    history["best_epoch"] = best_epoch
+    return history
 
-        return loss, accuracy
 
-    def train(self, X_train, Y_train_one_hot, X_val, Y_val_one_hot, epochs, batch_size, learning_rate):
-        """
-        Trains the MLP model with Batch Norm and Dropout.
+def plot_history(history: dict, path: str | Path, title: str = "") -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
-        Args:
-            X_train (np.array): Training images.
-            Y_train_one_hot (np.array): One-hot encoded training labels.
-            X_val (np.array): Validation images.
-            Y_val_one_hot (np.array): One-hot encoded validation labels.
-            epochs (int): Number of training epochs.
-            batch_size (int): Size of mini-batches.
-            learning_rate (float): Learning rate for the optimizer.
-
-        Returns:
-            dict: Training history (loss and accuracy for train and validation sets).
-        """
-        history = {
-            'train_loss': [], 'train_accuracy': [],
-            'val_loss': [], 'val_accuracy': []
-        }
-        num_train_samples = X_train.shape[0]
-
-        print("\n--- Starting Training ---")
-        for epoch in range(1, epochs + 1):
-            # Shuffle training data
-            permutation = np.random.permutation(num_train_samples)
-            X_train_shuffled = X_train[permutation]
-            Y_train_shuffled = Y_train_one_hot[permutation]
-
-            epoch_train_losses = []
-            epoch_train_accuracies = []
-
-            for i in range(0, num_train_samples, batch_size):
-                X_batch = X_train_shuffled[i:i + batch_size]
-                Y_batch_one_hot = Y_train_shuffled[i:i + batch_size]
-
-                # Ensure batch is not empty
-                if X_batch.shape[0] == 0:
-                    continue
-
-                # Apply Data Augmentation
-                X_batch_augmented = random_horizontal_flip(X_batch)
-                X_batch_augmented = random_crop(X_batch_augmented, pad_amount=4)
-
-                X_batch = X_batch_augmented # use augmented batch for training
-
-                # Forward pass
-                predictions, activations_cache, pre_activations_cache, bn_caches, dropout_caches = \
-                    self.forward_pass(X_batch, training=True)
-
-                batch_loss = cross_entropy_loss(Y_batch_one_hot, predictions)
-
-                l2_reg_loss = 0
-                for j in range(1, self.num_layers): # sum over all weight matrices
-                    l2_reg_loss += np.sum(np.square(self.weights[f'W{j}']))
-
-                batch_loss += (self.weight_decay_lambda / (2 * X_batch.shape[0])) * l2_reg_loss
-
-                # Calculate loss and accuracy for the current batch
-                predicted_classes = np.argmax(predictions, axis=1)
-                true_classes = np.argmax(Y_batch_one_hot, axis=1)
-                batch_accuracy = np.mean(predicted_classes == true_classes)
-
-                epoch_train_losses.append(batch_loss)
-                epoch_train_accuracies.append(batch_accuracy)
-
-                # Backward pass
-                grads = self.backward_pass(X_batch, Y_batch_one_hot, activations_cache, pre_activations_cache, bn_caches, dropout_caches)
-
-                # L2 regularization term for weight gradients (already added in update_parameters)
-                # for j in range(1, self.num_layers):
-                #     grads[f'dW{j}'] += (self.weight_decay_lambda / X_batch.shape[0]) * self.weights[f'W{j}']
-
-                # Update parameters
-                self.update_parameters(grads, learning_rate, X_batch.shape[0])
-
-            # Calculate average training metrics for the epoch
-            avg_train_loss = np.mean(epoch_train_losses)
-            avg_train_accuracy = np.mean(epoch_train_accuracies)
-            history['train_loss'].append(avg_train_loss)
-            history['train_accuracy'].append(avg_train_accuracy)
-
-            # Evaluate on validation set
-            val_loss, val_accuracy = self.evaluate(X_val, Y_val_one_hot)
-            history['val_loss'].append(val_loss)
-            history['val_accuracy'].append(val_accuracy)
-
-            print(f"Epoch {epoch}/{epochs}: "
-                  f"Train Loss: {avg_train_loss:.4f}, Train Acc: {avg_train_accuracy:.4f} | "
-                  f"Val Loss: {val_loss:.4f}, Val Acc: {val_accuracy:.4f}")
-
-        print("--- Training Complete ---")
-        return history
-
-# Main execution block
-if __name__ == "__main__":
-    seed = 42
-    np.random.seed(seed)
-    
-    data_dir = './cifar-10-batches-py'
-    selected_class_names = ["airplane", "deer", "horse", "ship", "bird"]
-
-    download_and_extract_cifar10('./') # calls download function
-
-    print("Loading full CIFAR-10 dataset...")
-    train_data_full, train_labels_full, test_data_full, test_labels_full, all_class_names = \
-        load_cifar_dataset(data_dir)
-    print(f"Original CIFAR-10 class names: {all_class_names}")
-
-    print(f"\nPreprocessing training data for selected classes: {selected_class_names}...")
-    X_train_filtered, Y_train_one_hot_filtered, Y_train_int = preprocess_data(
-        train_data_full, train_labels_full, selected_class_names, all_class_names
-    )
-    print(f"Shape of preprocessed training images (X_train_filtered): {X_train_filtered.shape}")
-    print(f"Shape of one-hot encoded training labels (Y_train_one_hot_filtered): {Y_train_one_hot_filtered.shape}")
-
-    print(f"\nPreprocessing test data for selected classes: {selected_class_names}...")
-    X_test, Y_test_one_hot, Y_test_int = preprocess_data(
-        test_data_full, test_labels_full, selected_class_names, all_class_names
-    )
-    print(f"Shape of preprocessed test images (X_test): {X_test.shape}")
-    print(f"Shape of one-hot encoded test labels (Y_test_one_hot): {Y_test_one_hot.shape}")
-
-    # Split training data into training and validation sets
-    val_split_ratio = 0.2 # 20% for validation
-    num_total_train = X_train_filtered.shape[0]
-    num_val_samples = int(num_total_train * val_split_ratio)
-
-    # Shuffle indices before splitting to ensure random distribution
-    indices = np.arange(num_total_train)
-    np.random.shuffle(indices)
-
-    X_val = X_train_filtered[indices[:num_val_samples]]
-    Y_val_one_hot = Y_train_one_hot_filtered[indices[:num_val_samples]]
-
-    X_train = X_train_filtered[indices[num_val_samples:]]
-    Y_train_one_hot = Y_train_one_hot_filtered[indices[num_val_samples:]]
-
-    print(f"\nTraining data split: {X_train.shape[0]} samples for training, {X_val.shape[0]} samples for validation.")
-    print(f"X_train shape: {X_train.shape}, Y_train_one_hot shape: {Y_train_one_hot.shape}")
-    print(f"X_val shape: {X_val.shape}, Y_val_one_hot shape: {Y_val_one_hot.shape}")
-    
-    
-    
-    # Display a few images to verify
-    print("\nDisplaying a few preprocessed images...")
-    fig, axes = plt.subplots(1, 5, figsize=(15, 3))
-    for i in range(5):
-        img = X_train_filtered[i].reshape(3, 32, 32).transpose(1, 2, 0)
-        axes[i].imshow(img)
-        new_id_to_original_name = {new_id: name for new_id, name in enumerate(selected_class_names)}
-        true_int_label = np.argmax(Y_train_one_hot_filtered[i])
-        axes[i].set_title(new_id_to_original_name[true_int_label])
-        axes[i].axis('off')
-    plt.savefig('example_preprocessed_images.png')
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    for ax, key, label in ((axes[0], "loss", "Cross-entropy loss"), (axes[1], "acc", "Accuracy")):
+        ax.plot(history[f"train_{key}"], label="Training")
+        ax.plot(history[f"val_{key}"], label="Validation")
+        ax.axvline(history["best_epoch"] - 1, color="grey", ls=":", lw=1, label="Best epoch")
+        ax.set(xlabel="Epoch", ylabel=label)
+        ax.grid(alpha=0.3)
+        ax.legend()
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
     plt.close(fig)
 
 
-    print("\nData loading and preprocessing complete!")
+def main() -> None:
+    from experiments import BEST, VARIANTS, build
 
-    # MLP Initialization
-    print("\n--- Deep MLP Initialization ---")
-    input_dim = X_train.shape[1]
-    output_dim = Y_train_one_hot.shape[1]
-    
-    # Deep model architecture (10 layers, 1 input + 8 hidden layers + 1 output)
-    # deep_mlp_architecture = [input_dim, 512, 512, 256, 256, 128, 128, 64, 64, output_dim] # too powerful for the data (overfitting)
-    deep_mlp_architecture = [input_dim, 256, 256, 128, 128, 64, 64, 32, 32, output_dim]
-    
-    print(f"Deep MLP Architecture (nodes per layer): {deep_mlp_architecture}")
-    model = MLP(deep_mlp_architecture)
-    print("Deep MLP model initialized successfully!")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data", default=".", help="folder that holds (or will hold) cifar-10-batches-py")
+    parser.add_argument("--variant", default=BEST, choices=list(VARIANTS), help="which model to train")
+    parser.add_argument("--epochs", type=int, help="override the number of epochs")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
 
-    # Training Parameters
-    epochs = 100
-    batch_size = 64
-    learning_rate = 0.002
-    
-    # Train the model
-    history = model.train(X_train, Y_train_one_hot, X_val, Y_val_one_hot,
-                          epochs, batch_size, learning_rate)
-    
-    # Evaluate on Test Set after training
-    print("\n--- Evaluating on Test Set ---")
-    test_loss, test_accuracy = model.evaluate(X_test, Y_test_one_hot)
-    print(f"Final Test Loss: {test_loss:.4f}")
-    print(f"Final Test Accuracy: {test_accuracy:.4f}")
+    data = load_dataset(args.data)
+    print(f"{len(data.X_train)} training, {len(data.X_val)} validation, {len(data.X_test)} test images")
+    model, data, options = build(args.variant, data, args.seed)
+    if args.epochs:
+        options["epochs"] = args.epochs
+    print(f"{args.variant}: layers {model.sizes}")
+    history = train(model, data, seed=args.seed, **options)
+    _, accuracy = model.evaluate(data.X_test, data.y_test)
+    print(f"Best epoch {history['best_epoch']}, test accuracy {accuracy:.4f}")
+    plot_history(history, "training_history.png", args.variant)
+    print("Saved training_history.png")
 
-    # Plotting Results
-    print("\n--- Plotting Training History ---")
-    plt.figure(figsize=(12, 5))
 
-    plt.subplot(1, 2, 1)
-    plt.plot(history['train_loss'], label='Train Loss')
-    plt.plot(history['val_loss'], label='Validation Loss')
-    plt.title('Loss over Epochs')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.legend()
-    plt.grid(True)
-
-    plt.subplot(1, 2, 2)
-    plt.plot(history['train_accuracy'], label='Train Accuracy')
-    plt.plot(history['val_accuracy'], label='Validation Accuracy')
-    plt.title('Accuracy over Epochs')
-    plt.xlabel('Epoch')
-    plt.ylabel('Accuracy')
-    plt.legend()
-    plt.grid(True)
-
-    plt.tight_layout()
-    plt.savefig('deep_model_training_history_plot.png')
-    plt.close()
-
-    print("Training history plot saved as 'training_history_plot.png'")
-    print("Script finished successfully.")
+if __name__ == "__main__":
+    main()

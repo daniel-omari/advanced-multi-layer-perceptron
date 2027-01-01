@@ -1,0 +1,13 @@
+# The dataset, downloaded on the first run
+cifar-10-batches-py/
+cifar-10-python.*
+
+# Output of multilayer_perceptron.py
+training_history.png
+
+# Python
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
